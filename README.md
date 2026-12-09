@@ -16,7 +16,8 @@ written standards and a review loop. It holds:
   - pr-review: fact-check an open PR.
   - pr-respond: answer the review comments on a PR.
   - distill: turn findings that keep coming up into durable checks.
-- `claude/hooks/`: two hooks that hold a step until a review record exists.
+- `claude/hooks/`: three hooks. Two hold a step until a review record exists. The third holds an
+  edit until the path rule for that file is in context.
 - `learnings/`: the review loop. Its tools record what reviews find and rank what keeps coming up,
   so a repeated finding can become a durable check.
 
@@ -114,7 +115,8 @@ Add this block to `~/.claude/settings.json`:
       {"matcher": "Bash",
        "hooks": [{"type": "command", "command": "python3 ~/.claude/hooks/require-pre-review.py", "timeout": 15}]},
       {"matcher": "Write|Edit",
-       "hooks": [{"type": "command", "command": "python3 ~/.claude/hooks/require-plan-review.py", "timeout": 10}]}
+       "hooks": [{"type": "command", "command": "python3 ~/.claude/hooks/require-plan-review.py", "timeout": 10},
+                 {"type": "command", "command": "python3 ~/.claude/hooks/require-path-rules.py", "timeout": 10}]}
     ]
   }
 }
@@ -124,11 +126,23 @@ Add this block to `~/.claude/settings.json`:
   exists for the commit.
 - `require-plan-review.py` holds a spec write on a feature branch until a plan-review record exists
   for the branch.
+- `require-path-rules.py` holds a Write or Edit of a file that matches a path rule (a file in
+  `~/.claude/rules` with `paths:` front matter) until that rule is in context. Its message names
+  the rule files to read. Claude Code loads a path rule only after a read or an edit of a matching
+  file inside the project folder, so an edit can come first.
 
-Both are reminders, not controls. Both act only in repos under `~/src`. To change that, set
-`PRE_REVIEW_SCOPE` and `PLAN_REVIEW_SCOPE` to another folder in the `env` block of
-`~/.claude/settings.json`. The hooks read the learnings lib from `~/src/learnings/lib`, or from
-`LEARNINGS_LIB` when it is set.
+All three are reminders, not controls. They see only the tool calls Claude Code makes. The plan-review
+and path-rules hooks do not see a file that a Bash command writes.
+
+The two review hooks act only in repos under `~/src`. To change that, set `PRE_REVIEW_SCOPE` and
+`PLAN_REVIEW_SCOPE` to another folder in the `env` block of `~/.claude/settings.json`. They read
+the learnings lib from `~/src/learnings/lib`, or from `LEARNINGS_LIB` when it is set.
+
+The path-rules hook acts in every folder. It reads the rules from `~/.claude/rules`, or from
+`PATH_RULES_DIR` when it is set. It reads the session transcript, whose shape Claude Code does not
+document. If it cannot find or read the transcript, it lets the edit through and says so. If the
+shape of a Read in the transcript changes, it can hold every matching edit, even after a Read. Its
+message then says to tell the user.
 
 ## Run the specs
 
