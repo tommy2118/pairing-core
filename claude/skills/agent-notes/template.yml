@@ -1,0 +1,133 @@
+# Agent commit note schema
+# Written to refs/notes/agent after each slice.
+# One note per commit. Keep it scannable.
+
+intent: >
+  One sentence. What this slice accomplishes and why.
+
+slice: 2/5            # Position in the declared plan
+kind: refactor        # refactor | test | feature | fix | chore
+behavior_change: none # none | additive | breaking
+
+reversibility: trivial # trivial | reversible | entangled
+                       # trivial:    pure refactor / rename / test-only; `git revert` is safe
+                       # reversible: normal code change; revert works but may need re-fix
+                       # entangled:  touched schema / data / external state; revert alone insufficient
+
+scope:
+  declared:           # Files the plan said would change
+    - lib/foo.rb
+    - spec/foo_spec.rb
+  actual:             # Files this commit actually touched
+    - lib/foo.rb
+    - spec/foo_spec.rb
+  drift: []           # Files touched but not declared. Should be empty.
+
+proof:
+  tests_run: bundle exec rspec spec/foo_spec.rb
+  result: green       # green | red-expected | red-unexpected
+                      # THIS SLICE'S OWN VERDICT, not the runner's literal output.
+                      # A refactor that inherits a red from an earlier slice is `green` here;
+                      # suite state lives in `failing` below.
+  failing: 0          # Count of red-expected + red-unexpected in the suite after this commit.
+                      # 0 is the happy state. Non-zero is normal mid-branch (outside-in TDD);
+                      # agent-review renders it inline so the trajectory is scannable across slices.
+  coverage_delta: +0.2%
+
+tests:                # Did this commit need new/updated specs?
+  needed: "yes"       # "yes" | "no" | "existing"
+                      # ALWAYS QUOTE. YAML 1.1 parses unquoted yes/no as boolean true/false,
+                      # which silently breaks string matching in the renderer.
+  added:              # Spec files added/updated. Omit or empty if needed != "yes".
+    - spec/transmit_policy_spec.rb
+  rationale: >        # Required when needed: "no" | "existing" (say which specs cover it),
+                      # or when needed: "yes" but added is empty (say why it was skipped).
+    N/A
+
+lint:                 # Optional. Omit entirely if no lintable files were touched.
+  run: bundle exec rubocop lib/transmit_policy.rb
+  result: clean       # clean | warnings | errors | skipped
+  count: 0            # Warning or error count. 0 when clean.
+  rationale: >        # Required when result: skipped (say why — e.g., "no lintable files touched").
+    N/A
+
+verification:         # Optional. What was verified beyond "tests green"?
+                      # For slices touching production-facing config (schedulers, env vars,
+                      # infrastructure), tests prove logic; manual proves integration.
+                      # Omit on slices where the test suite is sufficient.
+  tested:
+    - "PerformCheckJob enqueues for due sites (unit test)"
+    - "Mailer sends with correct subject and body (unit test)"
+  manual:
+    - "Recurring entry fires in dev Solid Queue (ran 5min, observed 5 enqueues)"
+    - "Alert email received in Mailtrap with expected content"
+
+assumptions:          # Things that could be wrong about the WORLD — load-bearing beliefs
+                      # the author acted on without certainty. When something breaks, the
+                      # debugging question is "did an assumption fail?"
+                      # Rarely empty on honest commits.
+  - ALERT_EMAIL_TO will be set in production
+  - ".local" TLD won't appear in production URLs
+
+specifications:       # Rules this slice ESTABLISHES — not assumptions about the world,
+                      # but design decisions that became contracts. When something breaks,
+                      # the debugging question is "did we change the spec?" Conflating with
+                      # assumptions forces the post-mortem to re-derive which is which.
+  - "Flip detection: previous_status != down AND current_status == down"
+  - "Alerts fire after_commit, outside the transaction — losing an alert is recoverable"
+
+deviations_from_plan: none
+
+addresses: []         # Optional. PR review comments this slice addresses (populated by `pr-respond`
+                      # when a slice is created in response to review feedback).
+                      # Format: ["#<pr> comment <id>"] for line comments, ["#<pr>"] for general comments.
+                      # Organic slices leave this empty. Review-driven slices typically also set
+                      # deviations_from_plan: "addressing review feedback".
+
+trade_offs: >
+  Chose composition over a module mixin to keep the seam visible.
+  Alternative: include TransmitPolicy in the class. Rejected because
+  it hides the collaborator.
+
+interfaces:           # Cross-slice contracts. Populate when a slice crosses a contract
+                      # boundary (class/module public API, job entry point, shared type).
+                      #   consumed:  interfaces this slice depends on from earlier slices
+                      #   published: interfaces this slice exposes for later slices
+                      # Format: identifier(args) -> return, or just identifier(args).
+                      #
+                      # ENFORCEMENT IS REAL. agent-review walks the branch looking for the
+                      # same identifier published with different signatures across slices;
+                      # signature drift is a BLOCKING violation (fires --strict). A later
+                      # slice that quietly changes a published contract has nowhere to hide.
+                      # Empty/omitted for mechanical slices that don't cross boundaries.
+  consumed:
+    - HttpChecker.check(url) -> HttpChecker::Result  # from slice 3
+  published:
+    - PerformCheckJob.perform(site_id)
+    - PerformCheckJob.perform_later(site_id)
+
+self_review:          # Senior-reviewer questions considered. Surface only non-boring answers.
+                      # Walk the full checklist in SKILL.md every commit; empty is legitimate.
+  consistency: Matches the policy-as-collaborator pattern in lib/services/retry_service.rb:8.
+  metz: TransmitPolicy is 42 lines, all methods ≤4 lines.
+
+principle_violations: # Optional. Deliberate, justified violations of external standards
+                      # (Sandi Metz rules, SOLID, Demeter, etc.) that the author knowingly
+                      # broke with a good reason. Different from self_review.metz prose:
+                      # structured so a future reader can grep the notes ref for
+                      # "where did we break Metz?" and get a clean list without reading
+                      # every self_review block.
+                      #
+                      # CARRY-FORWARD, NOT BLOCKING. --strict never fires on these; the
+                      # agent-review summary surfaces them once at the bottom. Empty/omitted
+                      # on most commits.
+  - rule: "Sandi Metz 5-line method rule"
+    location: "lib/foo.rb:42-49"
+    justification: "Single straight-line pipeline; splitting would obscure the data flow."
+    considered_alternatives:
+      - "Extract to helper method (rejected: single-caller indirection without benefit)"
+      - "Inline intermediate vars (rejected: the pipeline IS the abstraction)"
+
+confidence: high      # high | medium | low
+reviewer_attention:   # Where you want the reviewer to look
+  - lib/foo.rb:42-58  # The extracted policy object

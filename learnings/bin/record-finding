@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Records review findings in a learnings store. The one writer: review skills hand it their record
+or a JSON list of findings, and never write the store's files themselves.
+
+    record-finding --from-record <review record> [--repo-dir <reviewed repo>]
+    record-finding --repo-dir <reviewed repo> < findings.json
+
+A review record (pre-review, plan-review) is the markdown file the pass writes; RECORDING.md gives
+its shape. JSON on stdin is for callers with no record, such as pr-respond.
+
+A finding from a repo whose shared git directory is under the work scope goes to the work store;
+every other finding goes to the personal store (~/src/learnings). Stores says which is which, from
+~/.config/learnings/stores. The kind must be in the personal store's kinds.md. The whole batch is refused if one finding is invalid.
+Written files are committed in the store, never pushed.
+Specs: tests/test_record_finding.py, tests/test_from_record.py"""
+import argparse
+import json
+import os
+import sys
+from dataclasses import fields
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+from learnings import (  # noqa: E402
+    STAGES, Finding, GitCommitter, GitWorkspace, Kinds, Origin, Refused, Store,
+    clock_from, read_record, stores_from,
+)
+
+REQUIRED = ["kind", "stage", "earliest_stage", "source_lens", "where", "summary", "source"]
+ALLOWED = {"stage": STAGES, "earliest_stage": STAGES, "outcome": ("open", "accepted", "declined")}
+
+
+def build_findings(entries, origin, kinds):
+    problems, findings = [], []
+    for i, entry in enumerate(entries, 1):
+        missing = [name for name in REQUIRED if not entry.get(name)]
+        if missing:
+            problems.append(f"finding {i}: missing {', '.join(missing)}")
+            continue
+        entry = {"outcome": "open", "change": origin.change, **entry}
+        for name, allowed in ALLOWED.items():
+            if entry[name] not in allowed:
+                problems.append(f"finding {i}: {name} is {entry[name]!r}; use one of {', '.join(allowed)}")
+        if not kinds.known(entry["kind"]):
+            problems.append(f"finding {i}: unknown kind {entry['kind']!r}")
+        known = {f.name for f in fields(Finding)}
+        findings.append(Finding(**{**{k: v for k, v in entry.items() if k in known},
+                                   "found_on": None, "repo": origin.repo}))
+    return findings, problems
+
+
+def from_record(path, repo_dir, workspace):
+    """The record's findings as entries, and where they came from. None when the pass was skipped."""
+    record = read_record(path)
+    if record.header.get("skipped"):
+        return None, None, record
+    header = record.header
+    change = header.get("change") or header.get("branch") or header.get("commit")
+    if not change:
+        raise Refused(f"{path} names no change, branch, or commit in its header")
+    found = workspace.describe(repo_dir or os.path.dirname(os.path.abspath(path)))
+    origin = Origin(common_dir=found.common_dir, repo=found.repo, change=change)
+    source = os.path.abspath(path)
+    entries = [{**entry, "stage": record.stage, "source": source} for entry in record.entries]
+    return entries, origin, record
+
+
+def main(argv=None, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr, env=os.environ,
+         workspace=None, committer=None):
+    parser = argparse.ArgumentParser(description="Record review findings in a learnings store.")
+    parser.add_argument("--from-record", metavar="RECORD", help="a review record to read the findings from")
+    parser.add_argument("--repo-dir", help="a directory in the reviewed repo (required with JSON)")
+    args = parser.parse_args(argv)
+    if not args.from_record and not args.repo_dir:
+        parser.error("give --from-record, or --repo-dir with JSON on stdin")
+    clock, workspace = clock_from(env), workspace or GitWorkspace()
+    try:
+        stores = stores_from(env)
+        if args.from_record:
+            entries, origin, record = from_record(args.from_record, args.repo_dir, workspace)
+            if entries is None:
+                print(f"skipped: {record.header['skipped']}", file=stdout)
+                return 0
+            if record.header.get("found_on"):
+                clock = (lambda day: lambda: day)(record.header["found_on"])
+        else:
+            entries = json.load(stdin)
+            origin = workspace.describe(args.repo_dir) if entries else None
+        if not entries:
+            return 0
+        root = stores.route(origin.common_dir)
+        if not os.path.isdir(os.path.join(root, ".git")):
+            raise Refused(f"no learnings store at {root}; create it with `git init {root}` first")
+        kinds_path = stores.kinds_path
+        findings, problems = build_findings(entries, origin, Kinds(kinds_path))
+        if problems:
+            if any("unknown kind" in p for p in problems):
+                problems.append(
+                    f"A new kind needs the user's yes: ask the user, and on their yes add it to "
+                    f"{kinds_path} as `- <kind>: <definition>` and commit it. Or use a listed kind."
+                )
+            raise Refused("nothing recorded:\n" + "\n".join(problems))
+        result = Store(root, clock, committer or GitCommitter()).add(findings)
+    except (Refused, OSError) as refusal:
+        print(f"record-finding: {refusal}", file=stderr)
+        return 1
+    for path in result.written:
+        print(path, file=stdout)
+    for finding in result.skipped:
+        print(f"already recorded: {finding.kind} at {finding.where} on {finding.change}", file=stdout)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

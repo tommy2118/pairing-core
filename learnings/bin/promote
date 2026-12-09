@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Records the user's decision on a pattern distill proposed. The one writer of promotions: it
+records the decision and never edits the target file.
+
+    promote < promotion.json             a new promotion: proposed, landed, or declined
+    promote --land <promotion file>      a proposed promotion whose target change is in
+    promote --withdraw <promotion file>  a proposed promotion that will not land
+
+A promotion goes to the work store when its target really lives under the work scope, or is a
+project memory of a repo there (~/.claude/projects), else to the personal store. A personal
+promotion names work findings only as a count; a companion file in the work store lists them.
+Stores says which store is which. Written files are committed in their store, never pushed.
+Specs: tests/test_promote.py"""
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+from learnings import (  # noqa: E402
+    GitCommitter, Kinds, Promotion, Refused, clock_from, read_promotion, stores_from,
+)
+
+NEW_STATES = ("proposed", "landed", "declined")
+
+
+class Promotions:
+    """Owns the promotion files of one store. Refuses to know about the date or git."""
+
+    def __init__(self, root, committer):
+        self.root = Path(root)
+        self.committer = committer
+
+    def add(self, promotion):
+        directory = self.root / "promotions"
+        directory.mkdir(exist_ok=True)
+        slug = re.sub(r"[^a-z0-9]+", "-", promotion.pattern.lower()).strip("-")[:60].rstrip("-")
+        stem = f"{promotion.proposed_on}-{promotion.kind}-{slug}"
+        path, number = directory / f"{stem}.md", 1
+        while path.exists():
+            number += 1
+            path = directory / f"{stem}-{number}.md"
+        path.write_text(promotion.to_text())
+        return path
+
+    def commit(self, paths, message):
+        self.committer.commit(self.root, [str(p) for p in paths], message)
+
+
+def target_store(target, stores, projects_root):
+    """The store a promotion belongs in. A project memory belongs with the repo it remembers."""
+    real, projects = os.path.realpath(target), os.path.realpath(projects_root) + os.sep
+    if not real.startswith(projects):
+        return stores.route(target)
+    return stores.route_memory(real[len(projects):].split(os.sep)[0])
+
+
+def check(entry, stores):
+    problems = []
+    if not Kinds(stores.kinds_path).known(entry.get("kind")):
+        problems.append(f"unknown kind {entry.get('kind')!r}")
+    pattern = entry.get("pattern") or ""
+    if not pattern.strip() or "\n" in pattern:
+        problems.append("pattern must be one non-empty line")
+    if entry.get("state") not in NEW_STATES:
+        problems.append(f"state is {entry.get('state')!r}; use one of {', '.join(NEW_STATES)}")
+    if entry.get("state") in ("proposed", "landed") and not (entry.get("after") or "").strip():
+        problems.append("a proposed or landed promotion needs the wording it adds (after)")
+    if not os.path.isfile(entry.get("target") or ""):
+        problems.append(f"no target file at {entry.get('target')!r}")
+    if not entry.get("findings"):
+        problems.append("a promotion needs at least one finding")
+    for path in entry.get("findings") or []:
+        if not os.path.isfile(path):
+            problems.append(f"no finding at {path}")
+        elif stores.store_of(path) is None:
+            problems.append(f"{path} is not a finding in any store")
+    if problems:
+        raise Refused("nothing recorded:\n" + "\n".join(problems))
+
+
+def record(entry, stores, today, committer, projects_root):
+    check(entry, stores)
+    root = target_store(entry["target"], stores, projects_root)
+    by_store = {store: [] for store in stores.roots()}
+    for path in entry["findings"]:
+        by_store[stores.store_of(path)].append(path)
+    work_apart = bool(stores.work_store) and root == stores.personal and by_store[stores.work_store]
+    if work_apart and not os.path.isdir(os.path.join(stores.work_store, ".git")):
+        raise Refused(f"no work store at {stores.work_store} for the companion")
+    promotion = Promotion(
+        kind=entry["kind"], pattern=entry["pattern"], target=entry["target"],
+        anchor=entry.get("anchor", ""), state=entry["state"], proposed_on=today,
+        landed_on=today if entry["state"] == "landed" else "",
+        work_evidence=len(by_store[stores.work_store]) if work_apart else 0, companion_of="",
+        before=entry.get("before", ""), after=entry.get("after", ""),
+        findings=by_store[stores.personal] if work_apart else entry["findings"],
+    )
+    message = f"Record {entry['state']} promotion: {entry['kind']}"
+    store = Promotions(root, committer)
+    primary = store.add(promotion)
+    store.commit([primary], message)
+    written = [primary]
+    if work_apart:
+        companions = Promotions(stores.work_store, committer)
+        companion = companions.add(Promotion(
+            **{**promotion.__dict__, "work_evidence": 0, "companion_of": str(primary),
+               "findings": by_store[stores.work_store]}))
+        companions.commit([companion], message + " (evidence)")
+        written.append(companion)
+    return written
+
+
+def move(path, state, today, committer):
+    path = Path(path)
+    promotion = read_promotion(path)
+    if promotion.state != "proposed":
+        raise Refused(f"{path} is {promotion.state}; only a proposed promotion can be {state}")
+    landed_on = today if state == "landed" else promotion.landed_on
+    path.write_text(Promotion(**{**promotion.__dict__, "state": state, "landed_on": landed_on}).to_text())
+    committer.commit(path.parent.parent, [str(path)], f"Mark promotion {state}: {promotion.kind}")
+    return [path]
+
+
+def main(argv=None, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr, env=os.environ, committer=None):
+    parser = argparse.ArgumentParser(description="Record a decision on a distilled pattern.")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--land", metavar="PROMOTION", help="mark a proposed promotion landed")
+    group.add_argument("--withdraw", metavar="PROMOTION", help="mark a proposed promotion withdrawn")
+    args = parser.parse_args(argv)
+    today, committer = clock_from(env)(), committer or GitCommitter()
+    try:
+        stores = stores_from(env)
+        if args.land or args.withdraw:
+            written = move(args.land or args.withdraw, "landed" if args.land else "withdrawn", today, committer)
+        else:
+            projects_root = env.get("LEARNINGS_PROJECTS", os.path.expanduser("~/.claude/projects"))
+            written = record(json.load(stdin), stores, today, committer, projects_root)
+    except (Refused, ValueError, KeyError) as refusal:
+        print(f"promote: {refusal}", file=stderr)
+        return 1
+    for path in written:
+        print(path, file=stdout)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

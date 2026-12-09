@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Shows what reviews keep finding in a repo that a plan could have shown, so the author reads it
+before drawing the plan. It writes nothing and judges no pattern.
+
+    preflight --repo-dir <repo> [--days 60] [--top 10]
+
+Findings and promotions come only from the store that holds the repo's findings, so a work repo's
+preflight carries no personal text and the other way round. Kind definitions come from the
+personal kinds.md, which holds no work text.
+Specs: tests/test_preflight.py"""
+import argparse
+import datetime
+import os
+import sys
+from collections import defaultdict
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+from learnings import (  # noqa: E402
+    Finding, GitWorkspace, Kinds, Refused, Store, clock_from, read_promotions, stores_from, text_of,
+)
+
+
+def plan_showable(findings, repo, today, days):
+    """This repo's findings a plan could have shown, inside the window that ends today."""
+    today = datetime.date.fromisoformat(today)
+    start = today - datetime.timedelta(days=days)
+    return [f for f in findings
+            if f.repo == repo and f.outcome != "declined" and f.earliest_stage == "plan"
+            and start <= datetime.date.fromisoformat(f.found_on) <= today]
+
+
+def rank(findings, top):
+    """Kinds by count, then by their most recent finding. Each with its newest finding."""
+    by_kind = defaultdict(list)
+    for finding in findings:
+        by_kind[finding.kind].append(finding)
+    rows = [(kind, len(members), max(members, key=lambda f: f.found_on)) for kind, members in by_kind.items()]
+    rows.sort(key=lambda row: (row[2].found_on, row[0]), reverse=True)  # newest first breaks a tie
+    rows.sort(key=lambda row: row[1], reverse=True)                       # stable: count decides first
+    return rows[:top]
+
+
+def rules_for(root, repo):
+    """Landed promotions in this store that cite one of this repo's findings."""
+    landed = []
+    for _, promotion in read_promotions(root):
+        if promotion.state != "landed":
+            continue
+        if any(_repo_of(path) == repo for path in promotion.findings):
+            landed.append(promotion)
+    return landed
+
+
+def _repo_of(path):
+    try:
+        return Finding.from_text(text_of(path)).repo
+    except Refused:
+        return None
+
+
+def render(repo, days, rows, kinds, rules):
+    if not rows and not rules:
+        return f"Preflight for {repo}: No findings yet that a plan could have shown in the last {days} days.\n"
+    lines = [f"# Preflight for {repo}",
+             f"What reviews found in the last {days} days that a plan could have shown. Check the draft "
+             "against each; say which apply.", ""]
+    for kind, count, newest in rows:
+        lines.append(f"- **{kind} ({count})**: {kinds.definition(kind) or ''}")
+        lines.append(f"  Latest: {newest.where}. {newest.summary.splitlines()[0]}")
+    if rules:
+        lines += ["", "## Already a rule"]
+        lines += [f"- {p.pattern}: {p.target} ({p.anchor})" for p in rules]
+    return "\n".join(lines) + "\n"
+
+
+def main(argv=None, stdout=sys.stdout, stderr=sys.stderr, env=os.environ, workspace=None):
+    parser = argparse.ArgumentParser(description="Show what reviews keep finding in a repo, before the plan.")
+    parser.add_argument("--repo-dir", required=True, help="a directory in the repo")
+    parser.add_argument("--days", type=int, default=60, help="how far back to look")
+    parser.add_argument("--top", type=int, default=10, help="how many kinds to show")
+    args = parser.parse_args(argv)
+    today = clock_from(env)()
+    try:
+        stores = stores_from(env)
+        origin = (workspace or GitWorkspace()).describe(args.repo_dir)
+        root = stores.route(origin.common_dir)
+        findings = Store(root, clock=None, committer=None).findings() if os.path.isdir(os.path.join(root, "findings")) else []
+        rows = rank(plan_showable(findings, origin.repo, today, args.days), args.top)
+        rules = rules_for(root, origin.repo) if os.path.isdir(os.path.join(root, "promotions")) else []
+        kinds = Kinds(stores.kinds_path)
+    except Refused as refusal:
+        print(f"preflight: {refusal}", file=stderr)
+        return 1
+    print(render(origin.repo, args.days, rows, kinds, rules), file=stdout, end="")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

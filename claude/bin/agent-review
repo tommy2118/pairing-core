@@ -1,0 +1,242 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# bin/agent-review
+#
+# Render agent notes for a branch as a scannable walkthrough.
+# Usage:
+#   bin/agent-review                    # review HEAD vs main
+#   bin/agent-review main..feature/foo  # review a specific range
+#   bin/agent-review --strict           # fail on drift or low confidence
+
+require "yaml"
+require "optparse"
+
+NOTES_REF = "refs/notes/agent"
+
+options = { strict: false, range: "main..HEAD" }
+OptionParser.new do |opts|
+  opts.on("--strict") { options[:strict] = true }
+end.parse!
+options[:range] = ARGV.first if ARGV.first
+
+commits = `git log --format=%H #{options[:range]}`.lines.map(&:strip).reverse
+abort "No commits in range #{options[:range]}" if commits.empty?
+
+# Blocking: things that must be addressed before merge. --strict fires on these.
+violations = []
+# Carry-forward: informational facts about the branch. Not blocking.
+# Surfaced once in the summary, never fired by --strict.
+entangled_commits = []
+principle_violations_summary = []
+# Interface contract tracking. Key: identifier (e.g. "PerformCheckJob.perform").
+# Value: {signature, sha}. Used for cross-slice drift detection — a later slice
+# that publishes the same identifier with a different signature triggers a
+# BLOCKING violation.
+published_interfaces = {}
+published_summary = []
+consumed_summary = []
+
+commits.each_with_index do |sha, i|
+  subject = `git log -1 --format=%s #{sha}`.strip
+  parents = `git log -1 --format=%P #{sha}`.strip.split
+
+  puts "=" * 72
+  puts "[#{i + 1}/#{commits.size}] #{sha[0, 10]}  #{subject}"
+  puts "=" * 72
+
+  if parents.size > 1
+    puts "  (merge commit — not annotated)"
+    next
+  end
+
+  raw_note = `git notes --ref=#{NOTES_REF} show #{sha} 2>/dev/null`
+
+  # Since 2026-11-11 notes are written only for special cases, so a commit without one is normal.
+  if raw_note.empty?
+    puts "  (no agent note)"
+    next
+  end
+
+  begin
+    note = YAML.safe_load(raw_note)
+  rescue Psych::SyntaxError => e
+    puts "  (unparseable note — #{e.message.split("\n").first})"
+    violations << "#{sha[0, 10]} unparseable note"
+    next
+  end
+  puts "  intent:     #{note['intent']}"
+  puts "  slice:      #{note['slice']}  (#{note['kind']})"
+  puts "  behavior:   #{note['behavior_change']}"
+
+  reversibility = note["reversibility"]
+  if reversibility == "entangled"
+    puts "  rollback:   ENTANGLED (revert alone insufficient)"
+    entangled_commits << "#{sha[0, 10]} entangled"
+  elsif reversibility
+    puts "  rollback:   #{reversibility}"
+  end
+
+  failing = note.dig("proof", "failing") || 0
+  failing_tag = failing > 0 ? " [#{failing} failing]" : ""
+  puts "  proof:      #{note.dig('proof', 'result')} via #{note.dig('proof', 'tests_run')}#{failing_tag}"
+
+  tests = note["tests"] || {}
+  added = tests["added"] || []
+  # YAML 1.1 parses unquoted yes/no as true/false, so coerce and accept both spellings.
+  needed = tests["needed"].to_s.downcase
+  case needed
+  when "yes", "true"
+    if added.empty?
+      rationale = tests["rationale"] || "(no rationale)"
+      puts "  tests:      NEEDED BUT NONE ADDED — #{rationale}"
+      violations << "#{sha[0, 10]} tests skipped"
+    else
+      puts "  tests:      added #{added.join(', ')}"
+    end
+  when "existing"
+    puts "  tests:      existing coverage — #{tests['rationale']}"
+  when "no", "false"
+    puts "  tests:      n/a"
+  end
+
+  lint = note["lint"]
+  if lint
+    lint_run = lint["run"]
+    count = lint["count"] || 0
+    case lint["result"].to_s.downcase
+    when "clean"
+      puts "  lint:       clean via #{lint_run}"
+    when "warnings"
+      puts "  lint:       #{count} warning#{count == 1 ? '' : 's'} via #{lint_run}"
+    when "errors"
+      puts "  lint:       ERRORS (#{count}) via #{lint_run}"
+      violations << "#{sha[0, 10]} lint errors (#{count})"
+    when "skipped"
+      rationale = lint["rationale"].to_s.strip
+      if rationale.empty? || rationale == "N/A"
+        puts "  lint:       SKIPPED without rationale"
+        violations << "#{sha[0, 10]} lint skipped without rationale"
+      else
+        puts "  lint:       skipped — #{rationale}"
+      end
+    end
+  end
+
+  puts "  confidence: #{note['confidence']}"
+
+  drift = note.dig("scope", "drift") || []
+  unless drift.empty?
+    puts "  DRIFT:      #{drift.join(', ')}"
+    violations << "#{sha[0, 10]} drift: #{drift.join(', ')}"
+  end
+
+  if note["deviations_from_plan"] && note["deviations_from_plan"] != "none"
+    puts "  DEVIATION:  #{note['deviations_from_plan']}"
+  end
+
+  addresses = note["addresses"] || []
+  unless addresses.empty?
+    puts "  addresses:  #{addresses.join(', ')}"
+  end
+
+  attention = note["reviewer_attention"] || []
+  unless attention.empty?
+    puts "  look at:    #{attention.join(', ')}"
+  end
+
+  considered = note["self_review"] || {}
+  unless considered.empty?
+    puts "  considered:"
+    considered.each { |k, v| puts "    #{k}: #{v}" }
+  end
+
+  interfaces_data = note["interfaces"] || {}
+  if interfaces_data.is_a?(Hash)
+    consumed = interfaces_data["consumed"] || []
+    published = interfaces_data["published"] || []
+    if !consumed.empty? || !published.empty?
+      puts "  interfaces:"
+      unless consumed.empty?
+        puts "    consumed:"
+        consumed.each do |entry|
+          puts "      - #{entry}"
+          consumed_summary << "#{sha[0, 10]} #{entry}"
+        end
+      end
+      unless published.empty?
+        puts "    published:"
+        published.each do |entry|
+          puts "      - #{entry}"
+          published_summary << "#{sha[0, 10]} #{entry}"
+
+          # Drift detection: identifier is everything before the first paren.
+          key = entry.to_s.split("(", 2).first.to_s.strip
+          signature = entry.to_s.strip
+          if published_interfaces.key?(key)
+            prior = published_interfaces[key]
+            if prior[:signature] != signature
+              violations << "#{sha[0, 10]} interface drift: #{key} was \"#{prior[:signature]}\" (#{prior[:sha]}), now \"#{signature}\""
+            end
+          else
+            published_interfaces[key] = { signature: signature, sha: sha[0, 10] }
+          end
+        end
+      end
+    end
+  end
+
+  violated = note["principle_violations"] || []
+  unless violated.empty?
+    puts "  violated:"
+    violated.each do |v|
+      rule = v["rule"] || "?"
+      location = v["location"] || "?"
+      why = v["justification"] || "(no justification)"
+      puts "    - #{rule} @ #{location} — #{why}"
+      principle_violations_summary << "#{sha[0, 10]} #{rule} @ #{location} — #{why}"
+    end
+  end
+
+  if note["confidence"] == "low"
+    violations << "#{sha[0, 10]} low confidence"
+  end
+end
+
+puts
+puts "=" * 72
+
+carry_forward_count = entangled_commits.size + principle_violations_summary.size + published_summary.size + consumed_summary.size
+if carry_forward_count > 0
+  puts "Carry-forward (informational, not blocking):"
+  unless entangled_commits.empty?
+    puts "  Entangled commits (rollback requires planning):"
+    entangled_commits.each { |v| puts "    - #{v}" }
+  end
+  unless principle_violations_summary.empty?
+    puts "  Principle violations (deliberate, justified):"
+    principle_violations_summary.each { |v| puts "    - #{v}" }
+  end
+  if !published_summary.empty? || !consumed_summary.empty?
+    puts "  Interface contracts:"
+    unless published_summary.empty?
+      puts "    Published:"
+      published_summary.each { |v| puts "      #{v}" }
+    end
+    unless consumed_summary.empty?
+      puts "    Consumed:"
+      consumed_summary.each { |v| puts "      #{v}" }
+    end
+  end
+  puts
+end
+
+if violations.empty?
+  carry_suffix = carry_forward_count > 0 ? " #{carry_forward_count} carry-forward note#{carry_forward_count == 1 ? '' : 's'}." : ""
+  puts "Clean. #{commits.size} slices, no blocking issues.#{carry_suffix}"
+  exit 0
+else
+  puts "Issues (blocking — must address before merge):"
+  violations.each { |v| puts "  - #{v}" }
+  exit(options[:strict] ? 1 : 0)
+end

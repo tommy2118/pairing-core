@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Ranks the finding kinds in the learnings stores, so a distill run knows where to read first.
+It writes nothing and judges no pattern; reading the findings is the distill skill's job.
+
+    distill [--days 21] [--top N] [--json]
+
+Kinds are ranked by findings in the last --days days, then by total. Declined findings don't count.
+Each row lists the kind's promotions and, when one has landed, how many findings came after it.
+The JSON also names the stores it read, so the skill's agents read the same ones.
+Specs: tests/test_distill.py"""
+import argparse
+import dataclasses
+import datetime
+import json
+import os
+import sys
+from collections import defaultdict
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+from learnings import Refused, Store, clock_from, read_promotions, stores_from  # noqa: E402
+
+COLUMNS = ["recent", "total", "missed_at_plan", "changes", "repos", "after_promotion"]
+
+
+def rank(findings, promotions, today, days):
+    """One row per kind, best first. A promotion that is a companion of another isn't counted."""
+    today = datetime.date.fromisoformat(today)
+    by_kind, promoted = defaultdict(list), defaultdict(list)
+    for finding in findings:
+        if finding.outcome != "declined":
+            by_kind[finding.kind].append(finding)
+    for promotion in promotions:
+        if not promotion.companion_of:
+            promoted[promotion.kind].append(promotion)
+    rows = []
+    for kind, members in by_kind.items():
+        landed = [p.landed_on for p in promoted[kind] if p.state == "landed" and p.landed_on]
+        rows.append({
+            "kind": kind,
+            "total": len(members),
+            "recent": sum((today - datetime.date.fromisoformat(f.found_on)).days <= days for f in members),
+            "missed_at_plan": sum(f.earliest_stage == "plan" and f.stage != "plan" for f in members),
+            "changes": len({(f.repo, f.change) for f in members}),
+            "repos": len({f.repo for f in members}),
+            "promotions": [{"pattern": p.pattern, "state": p.state, "landed_on": p.landed_on,
+                            "target": p.target} for p in promoted[kind]],
+            "after_promotion": sum(f.found_on > max(landed) for f in members) if landed else None,
+        })
+    return sorted(rows, key=lambda r: (-r["recent"], -r["total"], r["kind"]))
+
+
+def table(rows):
+    lines = ["  ".join(COLUMNS + ["kind"])]
+    for row in rows:
+        cells = ["-" if row[c] is None else str(row[c]) for c in COLUMNS]
+        lines.append("  ".join(cell.rjust(len(c)) for cell, c in zip(cells, COLUMNS)) + "  " + row["kind"])
+    return "\n".join(lines)
+
+
+def main(argv=None, stdout=sys.stdout, stderr=sys.stderr, env=os.environ):
+    parser = argparse.ArgumentParser(description="Rank finding kinds across the learnings stores.")
+    parser.add_argument("--days", type=int, default=21, help="how far back counts as recent")
+    parser.add_argument("--top", type=int, help="show only the first N kinds")
+    parser.add_argument("--json", action="store_true", help="print JSON for the distill skill")
+    args = parser.parse_args(argv)
+    today = clock_from(env)()
+    findings, promotions = [], []
+    try:
+        stores = stores_from(env)
+        for root in stores.roots():
+            if not os.path.isdir(root):
+                print(f"distill: no store at {root}; read as empty", file=stderr)
+                continue
+            findings += Store(root, clock=None, committer=None).findings()
+            promotions += [promotion for _, promotion in read_promotions(root)]
+    except Refused as refusal:
+        print(f"distill: {refusal}", file=stderr)
+        return 1
+    rows = rank(findings, promotions, today, args.days)[: args.top]
+    if args.json:
+        print(json.dumps({"today": today, "days": args.days, "stores": dataclasses.asdict(stores),
+                          "kinds": rows}, indent=1), file=stdout)
+    else:
+        print(table(rows), file=stdout)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
