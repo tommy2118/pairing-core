@@ -70,8 +70,9 @@ that nobody checked. So the Claims lens comes first, and every run ends with a c
    survivor. A contradicted claim from the ledger is a finding too: give it its own
    `### unchecked-claim: <where>` block. A pass with no findings writes `## Findings`, then `None.`.
    Create the feature branch first if it doesn't exist yet. The require-plan-review hook holds a
-   spec write on the branch until this file exists. It is a reminder, not a control: it doesn't see a
-   spec written through Bash, and it doesn't notice a changed plan. For a change with no body plan,
+   spec write on the branch until this file exists, a spec written through Bash included. It is a
+   reminder, not a control: it misses some Bash writes (`~/.claude/hooks/bash_writes.py` lists
+   them), and it doesn't notice a changed plan. For a change with no body plan,
    the user may agree to skip; then the record's header says `skipped: <reason>` and has no findings.
 7. **Record the findings in the learnings store.** Run
    `~/src/learnings/bin/record-finding --from-record <the record in the git directory>`. That copy

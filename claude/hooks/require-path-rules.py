@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Holds a Write or Edit of a file that matches a path rule (a file in ~/.claude/rules with
-`paths:` front matter) until that rule is in context. Claude Code attaches a path rule only after
+"""Holds a write (Write, Edit, or a Bash command that writes one) of a file that matches a path
+rule (a file in ~/.claude/rules with `paths:` front matter) until that rule is in context. Claude Code attaches a path rule only after
 the tool result of a matching read or edit inside the project folder, and never for a file outside
 it. A hook can't paste the rule in: additionalContext is capped at 10,000 characters. So the hook
 names the rule files to read with the Read tool.
@@ -13,8 +13,9 @@ The transcript shapes are not documented. If the compact_boundary shape changes,
 before a compaction still count, and nothing says so. If the Read shape changes, no read counts:
 every matching edit is held, and reading the rule doesn't clear it. That failure is loud on
 purpose; a long session with no Read is common (many read only through Bash), so it can't be
-told apart from a format change. A reminder for agents, not enforcement: an edit through Bash is
-not seen. Fails open, and says so, when it can't find or read the transcript.
+told apart from a format change. A reminder for agents, not enforcement: bash_writes.py names the
+Bash writes it sees, and its docstring lists what it misses. Fails open, and says so, when it
+can't find or read the transcript.
 Specs: ~/.claude/hooks/tests/test_require_path_rules.py"""
 import json
 import os
@@ -23,6 +24,9 @@ import subprocess
 import sys
 from collections import namedtuple
 from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from bash_writes import paths_written_by  # noqa: E402
 
 DEFAULT_RULES_DIR = os.path.expanduser("~/.claude/rules")
 
@@ -194,19 +198,27 @@ class Gate:
         self.rules_folder = rules_folder
         self.transcript = transcript
 
-    def decide(self, path):
-        rules = self.rules_folder.rules_for(path)
+    def decide(self, *paths):
+        """One verdict for every path a tool call writes, so a command that writes two kinds of
+        file holds once and names every rule it needs."""
+        rules = {path: self.rules_folder.rules_for(path) for path in paths}
+        rules = {path: found for path, found in rules.items() if found}
         if not rules:
             return ALLOW
         try:
-            missing = [r.file for r in rules if not self.transcript.in_context(r.file)]
+            missing = {path: [r.file for r in found if not self.transcript.in_context(r.file)]
+                       for path, found in rules.items()}
         except TranscriptUnreadable as error:
-            return Verdict("warn", f"require-path-rules: transcript not checked ({error}); {path} let through")
-        if not missing:
+            let_through = ", ".join(rules)
+            return Verdict("warn", f"require-path-rules: transcript not checked ({error}); {let_through} let through")
+        held = [path for path, files in missing.items() if files]
+        if not held:
             return ALLOW
+        files = list(dict.fromkeys(file for path in held for file in missing[path]))
+        subject = f"{held[0]} matches" if len(held) == 1 else f"{', '.join(held)} match"
         return Verdict("block", (
-            f"{path} matches path rules that are not in context:\n"
-            + "".join(f"  {file}\n" for file in missing)
+            f"{subject} path rules that are not in context:\n"
+            + "".join(f"  {file}\n" for file in files)
             + "Read each one with the Read tool, then retry. A read through Bash cat, or a read from "
             "before a compaction, does not count.\n"
             + "If a Read you made just now does not clear the hold, this hook may not recognise the "
@@ -216,14 +228,13 @@ class Gate:
 
 def main(stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr, env=os.environ):
     event = json.load(stdin)
-    path = (event.get("tool_input") or {}).get("file_path")
-    if not path:
+    paths = [os.path.abspath(path) for path in paths_written_by(event)]
+    if not paths:
         return 0
-    path = os.path.abspath(path)
     project_dir = env.get("CLAUDE_PROJECT_DIR") or event.get("cwd") or os.getcwd()
     rules_folder = RulesFolder(env.get("PATH_RULES_DIR", DEFAULT_RULES_DIR), GitRoot(fallback=project_dir))
     transcript = Transcript(event.get("transcript_path"), event.get("agent_id"))
-    verdict = Gate(rules_folder, transcript).decide(path)
+    verdict = Gate(rules_folder, transcript).decide(*paths)
     if verdict.kind == "block":
         print(verdict.message, file=stderr)
         return 2

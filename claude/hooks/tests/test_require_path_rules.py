@@ -104,6 +104,15 @@ class Fixture:
             event["agent_id"] = agent_id
         return self.run_event(event)
 
+    def run_command(self, command):
+        return self.run_event({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": command},
+            "transcript_path": str(self.transcript),
+            "cwd": str(self.project),
+        })
+
     def run_event(self, event):
         return subprocess.run(
             [sys.executable, str(HOOK)],
@@ -168,6 +177,25 @@ class HookAsClaudeCodeRunsIt(unittest.TestCase):
 
     def test_an_edit_is_held_like_a_write(self):
         self.assertHeld(self.f.run_hook(self.spec, tool_name="Edit"))
+
+    def test_a_write_through_bash_is_held_and_names_the_rule(self):
+        result = self.f.run_command("python3 - <<'EOF'\nopen('lib/app.rb', 'w').write('x')\nEOF")
+        self.assertHeld(result)
+        self.assertIn(str(self.f.rule("ruby.md")), result.stderr)
+
+    def test_a_bash_command_that_writes_two_kinds_of_file_holds_once_and_names_both_rules(self):
+        result = self.f.run_command("touch lib/app.rb tests/test_app.py")
+        self.assertHeld(result)
+        self.assertIn(str(self.f.rule("ruby.md")), result.stderr)
+        self.assertIn(str(self.f.rule("testing.md")), result.stderr)
+        self.assertEqual(result.stderr.count("Read each one"), 1)
+
+    def test_a_write_through_bash_goes_through_once_the_rule_was_read(self):
+        write_transcript(self.f.transcript, [read_of(self.f.rule("ruby.md"))])
+        self.assertAllowed(self.f.run_command("echo x > lib/app.rb"))
+
+    def test_a_bash_command_that_writes_no_matching_file_is_allowed(self):
+        self.assertAllowed(self.f.run_command("ls -la && echo x > notes.txt"))
 
     def test_a_matching_file_inside_the_project_folder_is_held_too(self):
         self.assertHeld(self.f.run_hook(self.f.project / "spec" / "models" / "upload_spec.rb"))

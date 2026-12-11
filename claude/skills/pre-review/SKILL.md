@@ -32,7 +32,10 @@ It complements `senior-review` (a self-walk of a general checklist, for agent no
 2. **Gather the direction.** Write `direction.md` in the scratchpad: where the project is going, as
    the project itself records it. Include the titles and acceptance criteria of the project's open
    tasks (from the ClickUp list, when there is one), follow-ups a reviewer has already agreed to, and
-   the paths of the repo's architecture docs (for example `docs/BOUNDED_CONTEXTS.md`). Leave out
+   the paths of the repo's architecture docs (for example `docs/BOUNDED_CONTEXTS.md`). List the
+   other open PRs that change any file this branch changes, by number and title
+   (`gh pr list --state open --json number,title,headRefName,files`, leaving out this branch's own),
+   so overlapping or duplicate work shows. Leave out
    anything that explains this branch: no plan, no work intent, no PR body, no agent notes, no
    rationale. The reviewer judges the code against the project, not against the author's reasons.
 3. **Review in fresh agents.** Each gets `reviewer-brief.md` from this directory, the paths to the
@@ -49,6 +52,9 @@ It complements `senior-review` (a self-walk of a general checklist, for agent no
    behaves (a default, a validation, a callback) gets a run before it is presented: a failing spec
    or a console check. Reading alone once claimed a required `belongs_to` would refuse to save, and
    Rails 8.1 only checks it when the key changes.
+   In full mode, also check the branch's own specs for a change in behavior: revert the production
+   change in a scratch worktree, run each such spec, and report any that still pass. Record one as
+   kind `wrong-reason-test`, source lens `pre-review Verify`, basis "ran".
 5. **Present** the survivors to the user, most consequential first. For each: the file and line, the
    finding, the alternative design, and the smaller fix if the alternative is out of scope. Where the
    skeptic disagreed, say so and say whose case the code supports. Don't fix anything yet: the user

@@ -60,9 +60,11 @@ task is a finding, even when it's correct today.
     packages, audit records. These keep a plain indexed column and survive deletion.
 13. **A new file, column or output with no stated purpose.** Ask what it is for (debugging, rollback,
     a reader) and whether every part of it serves that.
-14. **A second way to do something the repo already does.** New and edit forms that don't share a
-    `_form` partial when other resources do; a new tree builder beside an existing one. Look at the
-    extraction's sibling lists. A new member of a family (a step, a config section, a command, a key
+14. **A second way to do something the repo, its framework or its gems already do.** Before
+    accepting new code for a general job, look for the mechanism that already does it: grep the
+    repo, and read the framework or gem source (`bundle exec gem contents <gem>`). New and edit
+    forms that don't share a `_form` partial when other resources do; a new tree builder beside an
+    existing one. Look at the extraction's sibling lists. A new member of a family (a step, a config section, a command, a key
     message) that takes its arguments in another order, returns another shape, or spells its output
     differently from its siblings is a second way too.
 15. **An object that only passes through.** A new class or value whose members are another object's
@@ -83,6 +85,16 @@ at all, before asking how to make it better. Patching a bad choice is the most c
 19. **A comment claiming what the design achieves.** "So the callers only say it", "defined once so
     the two can't drift": check the callers. If they still each do what the comment says is done
     once, the design didn't deliver, and the comment hides that.
+20. **A comment doing another part's job.** A comment that narrates what the code does, carries a
+    reason that belongs in the commit message, or states what a test should prove. Name what replaces
+    it: a better name, an extracted method, a test, or the commit message. A comment stays only for
+    a trap a reader would otherwise "fix", in one line. The extraction lists every added comment.
+21. **A fix at the symptom.** A guard or special case placed where a problem shows up, while its
+    cause is elsewhere: upstream, in an earlier change, or at a boundary nobody drew. Name the cause
+    and where the fix belongs. Unlike item 17, the thing being patched is not new in this branch.
+22. **Complexity for a case nothing produces, or a gain nobody measured.** A guard, option or config
+    for an input no caller sends, or an optimization with no benchmark behind it. Ask for the caller
+    or the number. If there is none, the alternative design is to remove it.
 
 ## Output
 
@@ -94,7 +106,8 @@ For each finding:
 - **Why it matters:** one sentence, concrete: what goes wrong, what a newcomer misreads, or which
   open task it gets in the way of.
 - **Alternative design:** the different choice under which this finding wouldn't arise. Required for
-  Architecture and Alternatives findings; for Names, the better name.
+  Architecture and Alternatives findings; for Names, the better name. Give one recommendation and
+  say why. Do not hand the author a menu of options to choose from.
 - **Smaller fix:** only if the alternative is out of scope for this branch, the least change that
   answers it, and why it's second best.
 - **Basis:** "read" if you inferred it from the code, "ran" with the command if you reproduced it.

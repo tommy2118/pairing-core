@@ -49,7 +49,14 @@ def record_pass(repo, branch="feature/retention"):
 
 
 def run_hook(scope, tool_name, file_path):
-    event = {"tool_name": tool_name, "tool_input": {"file_path": str(file_path)}, "cwd": str(scope)}
+    return run_event(scope, {"tool_name": tool_name, "tool_input": {"file_path": str(file_path)}, "cwd": str(scope)})
+
+
+def run_command(scope, command, cwd):
+    return run_event(scope, {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(cwd)})
+
+
+def run_event(scope, event):
     return subprocess.run(
         [sys.executable, str(HOOK)],
         input=json.dumps(event), capture_output=True, text=True,
@@ -124,6 +131,26 @@ class HookAsClaudeCodeRunsIt(unittest.TestCase):
         result = run_hook(self.scope, "Write", self.repo / "spec/x_spec.rb")
         self.assertEqual(result.returncode, 0)
         self.assertIn("not checked", json.loads(result.stdout)["systemMessage"])
+
+    def test_a_spec_written_through_bash_is_held_like_a_write(self):
+        result = run_command(self.scope, "cat > spec/models/retention_spec.rb <<'EOF'\nx\nEOF", self.repo)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("No plan-review pass", result.stderr)
+
+    def test_a_bash_command_that_writes_two_specs_holds_once(self):
+        command = "python3 - <<'EOF'\nopen('spec/a_spec.rb', 'w')\nopen('spec/b_spec.rb', 'w')\nEOF"
+        result = run_command(self.scope, command, self.repo)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stderr.count("No plan-review pass"), 1)
+
+    def test_a_spec_written_through_bash_goes_through_once_plan_review_recorded_a_pass(self):
+        record_pass(self.repo)
+        result = run_command(self.scope, "touch spec/models/retention_spec.rb", self.repo)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
+    def test_a_bash_command_that_writes_no_spec_is_not_held(self):
+        result = run_command(self.scope, "touch app/models/retention.rb && git status", self.repo)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
 
     def test_an_event_with_no_file_path_is_not_held(self):
         event = {"tool_name": "Write", "tool_input": {}, "cwd": str(self.scope)}

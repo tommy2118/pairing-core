@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Holds a spec write (Write or Edit) on a feature branch in a repo under ~/src until the
-plan-review skill has recorded a pass for the branch: a file at
+"""Holds a spec write (Write, Edit, or a Bash command that writes one) on a feature branch in a
+repo under ~/src until the plan-review skill has recorded a pass for the branch: a file at
 <git-common-dir>/plan-review/<branch>.md. The body plan is reviewed before a test encodes it.
 
-A reminder for agents, not enforcement: a spec written through Bash is not seen, and a changed
-plan is not noticed. For a change with no body plan, the user agrees to skip and the agent writes
-the record saying `skipped: <reason>`. Fails open, and says so, when it can't tell the branch.
+A reminder for agents, not enforcement: bash_writes.py names the Bash writes it sees, and its
+docstring lists what it misses. A changed plan is not noticed. For a
+change with no body plan, the user agrees to skip and the agent writes the record saying
+`skipped: <reason>`. Fails open, and says so, when it can't tell the branch.
 Specs: ~/.claude/hooks/tests/test_require_plan_review.py"""
 import json
 import os
@@ -16,6 +17,7 @@ from collections import namedtuple
 from pathlib import PurePath
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from bash_writes import paths_written_by  # noqa: E402
 from review_record import record_checker  # noqa: E402
 
 DEFAULT_SCOPE = os.path.expanduser("~/src")
@@ -98,17 +100,20 @@ class Gate:
 
 def main(stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr, env=os.environ, workspace=None):
     event = json.load(stdin)
-    path = (event.get("tool_input") or {}).get("file_path")
-    if not path:
+    paths = [p for p in paths_written_by(event) if is_spec(p)]
+    if not paths:
         return 0
     check = record_checker(env)
     gate = Gate(workspace or GitWorkspace(), env.get("PLAN_REVIEW_SCOPE", DEFAULT_SCOPE), check=check)
-    verdict = gate.decide(path)
-    if verdict.kind == "block":
-        print(verdict.message, file=stderr)
+    verdicts = [gate.decide(path) for path in paths]
+    # Specs on one branch share one message, so a command that writes several holds once.
+    blocks = list(dict.fromkeys(v.message for v in verdicts if v.kind == "block"))
+    warnings = list(dict.fromkeys(v.message for v in verdicts if v.kind == "warn"))
+    if blocks:
+        print("\n\n".join(blocks), file=stderr)
         return 2
-    if verdict.kind == "warn":
-        print(json.dumps({"systemMessage": verdict.message}), file=stdout)
+    if warnings:
+        print(json.dumps({"systemMessage": "; ".join(warnings)}), file=stdout)
     return 0
 
 

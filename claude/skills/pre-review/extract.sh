@@ -49,6 +49,12 @@ printf '%s\n' "$ADDED" | awk -F: '
   body ~ /^[[:space:]]*def / && text != "" { printf "- %s\n```\n%s%s\n```\n", start, text, body }
   { text = ""; start = "" }'
 
+section "Every comment added in Ruby and JavaScript (could a name, a test or the commit message say it?)"
+printf '%s\n' "$ADDED" | awk -F: '
+  { body = $0; sub(/^[^:]+:[0-9]+:/, "", body) }
+  $1 ~ /\.(rb|rake)$/ && body ~ /^[[:space:]]*#/ && body !~ /^[[:space:]]*#[[:space:]]*(frozen_string_literal|encoding|typed|rubocop:)/ && body !~ /^#!/ { print "- " $1 ":" $2 ":" body; next }
+  $1 ~ /\.(js|ts)$/ && body ~ /^[[:space:]]*\/\// { print "- " $1 ":" $2 ":" body }'
+
 section "Class methods (does each one use its class?)"
 printf '%s\n' "$ADDED" | grep -E ':[[:space:]]*def self\.' | sed -E 's/^([^:]+:[0-9]+):[[:space:]]*/- \1 `/; s/$/`/' || true
 

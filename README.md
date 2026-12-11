@@ -114,7 +114,7 @@ Add this block to `~/.claude/settings.json`:
     "PreToolUse": [
       {"matcher": "Bash",
        "hooks": [{"type": "command", "command": "python3 ~/.claude/hooks/require-pre-review.py", "timeout": 15}]},
-      {"matcher": "Write|Edit",
+      {"matcher": "Write|Edit|Bash",
        "hooks": [{"type": "command", "command": "python3 ~/.claude/hooks/require-plan-review.py", "timeout": 10},
                  {"type": "command", "command": "python3 ~/.claude/hooks/require-path-rules.py", "timeout": 10}]}
     ]
@@ -126,13 +126,17 @@ Add this block to `~/.claude/settings.json`:
   exists for the commit.
 - `require-plan-review.py` holds a spec write on a feature branch until a plan-review record exists
   for the branch.
-- `require-path-rules.py` holds a Write or Edit of a file that matches a path rule (a file in
+- `require-path-rules.py` holds a write of a file that matches a path rule (a file in
   `~/.claude/rules` with `paths:` front matter) until that rule is in context. Its message names
   the rule files to read. Claude Code loads a path rule only after a read or an edit of a matching
   file inside the project folder, so an edit can come first.
 
-All three are reminders, not controls. They see only the tool calls Claude Code makes. The plan-review
-and path-rules hooks do not see a file that a Bash command writes.
+The plan-review and path-rules hooks act on a Write, an Edit, and a Bash command that writes a
+file. `bash_writes.py` reads the Bash command for its writes: redirects, `tee`, `sed -i`, `cp` and
+`mv`, and a script given to Python, Ruby, Perl or Node that writes a file. It is a heuristic. Its
+docstring lists the writes it misses.
+
+All three are reminders, not controls. They see only the tool calls Claude Code makes.
 
 The two review hooks act only in repos under `~/src`. To change that, set `PRE_REVIEW_SCOPE` and
 `PLAN_REVIEW_SCOPE` to another folder in the `env` block of `~/.claude/settings.json`. They read
